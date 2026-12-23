@@ -135,21 +135,63 @@ jobs:
         run: |
           set -eu
           mkdir -p release-assets
-          # -codesign=- re-signs ad-hoc after the frameworks are copied in.
-          # Without it the linker's signature is left invalidated by the
-          # install-name rewrites, and macOS refuses the app outright as
-          # "damaged" - which the user cannot override with right-click Open.
-          "$(brew --prefix qt@5)/bin/macdeployqt" build/depthmapX/depthmapX.app -codesign=-
-          # Fail loudly rather than shipping a bundle that still points at brew.
-          # Capture first so that set -e catches a failing otool: inside an `if`
-          # errexit is suspended, and a failed otool would feed grep nothing and
-          # look exactly like a clean bundle.
-          libs=$(otool -L build/depthmapX/depthmapX.app/Contents/MacOS/depthmapX)
-          if printf '%s\n' "$libs" | grep -q "$(brew --prefix)"; then
-            echo "::error::bundle still links against Homebrew, macdeployqt did not do its job"
-            printf '%s\n' "$libs" | grep "$(brew --prefix)"
-            exit 1
-          fi
+          app=build/depthmapX/depthmapX.app
+          fw="$app/Contents/Frameworks"
+          "$(brew --prefix qt@5)/bin/macdeployqt" "$app"
+
+          machos() { find "$app/Contents" -type f \( -name '*.dylib' -o -path '*/MacOS/*' -o -path '*.framework/Versions/*/Qt*' \); }
+          # Dependencies only, without the library's own install name.
+          deps() { otool -L "$1" | tail -n +2 | awk '{print $1}' | grep -vxF "$(otool -D "$1" | tail -n +2 | grep . || echo -)" || true; }
+
+          # macdeployqt silently skips @rpath dylibs whose rpath points inside the
+          # bundle. libbrotlicommon (cocoa plugin -> freetype -> libbrotlidec) went
+          # missing that way in 0.10.0, and the app aborted on launch. Copy such
+          # libraries in ourselves, repeating until no new ones turn up.
+          again=1
+          while [ "$again" = 1 ]; do
+            again=0
+            while IFS= read -r bin; do
+              for dep in $(deps "$bin" | grep '^@rpath/.*\.dylib$' || true); do
+                name=$(basename "$dep")
+                if [ ! -e "$fw/$name" ]; then
+                  cp -L "$(brew --prefix)/lib/$name" "$fw/$name"
+                  chmod u+w "$fw/$name"
+                  install_name_tool -id "@executable_path/../Frameworks/$name" "$fw/$name"
+                  again=1
+                fi
+                install_name_tool -change "$dep" "@executable_path/../Frameworks/$name" "$bin"
+              done
+            done < <(machos)
+          done
+
+          # Re-sign ad-hoc now that all install names are final. Without it the
+          # linker's signature is left invalidated by the rewrites, and macOS
+          # refuses the app outright as "damaged" - which the user cannot
+          # override with right-click Open.
+          codesign --force --deep --sign - "$app"
+
+          # Fail loudly rather than shipping a bundle that is not self-contained.
+          # Check every binary, not just the executable: plugins are only loaded
+          # at run time, and the tests use the offscreen plugin, not cocoa.
+          bad=0
+          while IFS= read -r bin; do
+            otool -L "$bin" >/dev/null || { echo "::error::otool failed on $bin"; exit 1; }
+            for dep in $(deps "$bin"); do
+              case "$dep" in
+                /usr/lib/*|/System/*) ;;
+                @executable_path/*)
+                  if [ ! -e "$app/Contents/MacOS/${dep#@executable_path/}" ]; then
+                    echo "::error::$bin: missing $dep"
+                    bad=1
+                  fi ;;
+                *)
+                  echo "::error::$bin: not self-contained: $dep"
+                  bad=1 ;;
+              esac
+            done
+          done < <(machos)
+          [ "$bad" = 0 ] || exit 1
+
           # An invalid signature is worse than no signature: macOS calls the app
           # "damaged" and offers only Move to Bin. Fail here rather than ship it.
           if ! codesign --verify --deep --strict build/depthmapX/depthmapX.app; then
